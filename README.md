@@ -130,6 +130,7 @@ atomcode-open-api [-p PORT] [-H HOST] [-g GATEWAY] [-v]
 |------|------|------|
 | `GET` | `/v1/models` | 列出可用模型 |
 | `POST` | `/v1/chat/completions` | 聊天补全（支持流式） |
+| `POST` | `/v1/responses` | Codex CLI 兼容的 responses 端点 |
 | `GET` | `/health` | 健康检查和统计 |
 | `GET` | `/` | Web 状态页 |
 
@@ -180,6 +181,45 @@ atomcode-open-api -H 0.0.0.0
 ### 支持 function calling 吗？
 
 支持。本项目是透传代理，所有 OpenAI API 功能（function calling、vision、streaming）都由上游模型支持。
+
+## Codex CLI 兼容
+
+本项目支持 [OpenAI Codex CLI](https://github.com/openai/codex)。Codex CLI 使用 `/v1/responses` 端点（而非 `/v1/chat/completions`），本代理会自动处理格式转换。
+
+### 使用方式
+
+```bash
+# 启动代理
+atomcode-open-api
+
+# 配置 Codex CLI
+codex --model deepseek-ai/DeepSeek-V4-Flash --provider custom
+# 或在 ~/.codex/config.toml 中配置
+```
+
+### 技术细节
+
+Codex CLI 使用 OpenAI Responses API 格式，与标准 Chat Completions API 不同：
+
+| 特性 | Chat Completions | Responses (Codex) |
+|------|------------------|-------------------|
+| 端点 | `/v1/chat/completions` | `/v1/responses` |
+| 消息格式 | `messages` 数组 | `input` 数组 |
+| 工具格式 | `tools` (嵌套) | `tools` (扁平) |
+| 流式事件 | `choices[].delta` | `response.output_text.delta` |
+
+本代理自动处理以下转换：
+
+1. **请求格式**: `input` → `messages`，`developer` → `system`
+2. **工具格式**: 扁平 `{name, ...}` → 嵌套 `{function: {name, ...}}`
+3. **响应格式**: `chat/completions` delta → `responses` delta 事件
+4. **Tool calls**: 正确处理流式 tool_calls 的 `index` 追踪
+
+### 注意事项
+
+- 部分模型（如 GLM-5.2）可能对 tool_calls 支持不完整
+- 建议使用 `deepseek-ai/DeepSeek-V4-Flash` 以获得最佳兼容性
+- 长对话历史可能导致模型响应变慢
 
 ## 开发
 

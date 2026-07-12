@@ -78,10 +78,20 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         content_len = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_len) if content_len > 0 else b""
+        body = b""
+        if content_len > 0:
+            remaining = content_len
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                body += chunk
+                remaining -= len(chunk)
 
         if self.path == "/v1/chat/completions":
             self._handle_chat_completions(body)
+        elif self.path == "/v1/responses":
+            self._handle_responses(body)
         else:
             self._respond_json(404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
 
@@ -162,6 +172,307 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self._handle_stream(body, start_ts, original_model, mapped_model)
         else:
             self._handle_non_stream(body, start_ts, original_model, mapped_model)
+
+    def _handle_responses(self, body: bytes):
+        """处理 /v1/responses 请求（Codex 使用），转换为 chat/completions 格式"""
+        start_ts = time.time()
+        try:
+            req = json.loads(body)
+        except json.JSONDecodeError:
+            self._respond_json(400, {"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}})
+            return
+
+        # 映射模型
+        original_model = req.get("model", "")
+        mapped_model = self.model_mapper.resolve(original_model)
+
+        # 转换 input → messages
+        messages = []
+        instructions = req.get("instructions", "")
+        if instructions:
+            messages.append({"role": "system", "content": instructions})
+
+        input_data = req.get("input", "")
+        if isinstance(input_data, str):
+            if input_data:
+                messages.append({"role": "user", "content": input_data})
+        elif isinstance(input_data, list):
+            for item in input_data:
+                if isinstance(item, dict):
+                    # 处理 tool results (function_call_output)
+                    if item.get("type") == "function_call_output":
+                        output = item.get("output", "")
+                        if output:
+                            messages.append({"role": "tool", "content": output, "tool_call_id": item.get("call_id", "")})
+                        continue
+                    
+                    role = item.get("role", "user")
+                    content = item.get("content", "")
+                    # 处理不同类型的内容格式
+                    if isinstance(content, list):
+                        texts = []
+                        for part in content:
+                            if isinstance(part, dict):
+                                # 尝试多种可能的字段名
+                                text = part.get("text", "") or part.get("output", "") or part.get("content", "")
+                                if text:
+                                    texts.append(text)
+                            elif isinstance(part, str):
+                                texts.append(part)
+                        content = "\n".join(texts)
+                    if role == "developer":
+                        role = "system"
+                    if role in ("user", "assistant", "system", "tool"):
+                        # 过滤掉包含乱码或错误信息的 assistant 消息
+                        if role == "assistant" and isinstance(content, str):
+                            # 更宽泛的过滤条件
+                            if ("litellm.BadRequestError" in content or 
+                                "completion_id" in content or 
+                                "completion ID" in content or
+                                "乱码" in content or
+                                "异常的 API 响应" in content or
+                                "上游 API" in content or
+                                "无法正常调用工具" in content or
+                                len(content) > 5000):
+                                continue  # 跳过被污染的消息
+                        messages.append({"role": role, "content": content})
+                elif isinstance(item, str):
+                    messages.append({"role": "user", "content": item})
+
+        if not messages:
+            messages.append({"role": "user", "content": "Hello"})
+
+        # 后处理：确保 tool 消息前面有 assistant 的 tool_calls
+        # 如果没有，把 tool 消息转为 user 消息（防止 400 错误）
+        fixed_messages = []
+        for i, msg in enumerate(messages):
+            if msg.get("role") == "tool":
+                # 检查前面是否有 assistant 消息带 tool_calls
+                has_tool_call = False
+                for j in range(i - 1, -1, -1):
+                    prev = messages[j]
+                    if prev.get("role") == "assistant":
+                        if prev.get("tool_calls"):
+                            has_tool_call = True
+                        break
+                    elif prev.get("role") in ("user", "system"):
+                        break
+                if has_tool_call:
+                    fixed_messages.append(msg)
+                else:
+                    # 转为 user 消息
+                    fixed_messages.append({"role": "user", "content": msg.get("content", "")})
+            else:
+                fixed_messages.append(msg)
+        messages = fixed_messages
+
+        # 白名单字段过滤
+        chat_req = {"model": mapped_model, "messages": messages, "stream": True}
+        for k in ("temperature", "top_p", "max_tokens", "stop", "frequency_penalty", "presence_penalty"):
+            if k in req:
+                chat_req[k] = req[k]
+
+        # 转发 tools 和 tool_choice（Codex 必需）
+        # 转换 tools 格式：Codex 发送 {type: "function", name: "...", ...}，后端需要 {type: "function", function: {name: "...", ...}}
+        if req.get("tools"):
+            converted_tools = []
+            for tool in req["tools"]:
+                if tool.get("type") == "function":
+                    # 转换为后端格式
+                    converted_tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": tool.get("name", ""),
+                            "description": tool.get("description", ""),
+                            "parameters": tool.get("parameters", {})
+                        }
+                    })
+                # 非 function 类型（如 web_search）直接忽略，后端不支持
+            if converted_tools:
+                chat_req["tools"] = converted_tools
+        if req.get("tool_choice"):
+            chat_req["tool_choice"] = req["tool_choice"]
+
+        # tool_choice 无 tools 时移除
+        if not chat_req.get("tools") and "tool_choice" in chat_req:
+            del chat_req["tool_choice"]
+
+        # 默认 max_tokens
+        if chat_req.get("max_tokens", 0) <= 0:
+            chat_req["max_tokens"] = 8192
+
+        chat_body = json.dumps(chat_req).encode()
+        if self.verbose:
+            tools_count = len(chat_req.get("tools", []))
+            self._log(f"Responses→Chat: model={mapped_model}, msgs={len(messages)}, tools={tools_count}, max_tokens={chat_req.get('max_tokens')}")
+            if tools_count > 0:
+                self._log(f"Tools[0]: {json.dumps(chat_req['tools'][0])[:200]}")
+            for i, m in enumerate(messages):
+                c = m.get("content", "")
+                if isinstance(c, str):
+                    c = c[:100]
+                else:
+                    c = str(c)[:100]
+                self._log(f"  msg[{i}] role={m.get('role')} content={c}")
+
+        # 强制流式，转换格式
+        self._handle_responses_stream(chat_body, start_ts, original_model, mapped_model)
+
+    def _handle_responses_stream(self, body: bytes, start_ts: float,
+                                  original_model: str, mapped_model: str):
+        """流式处理 responses 请求：chat/completions delta → responses delta"""
+        gateway, gw_url = self._select_gateway()
+        response_id = f"resp_{int(time.time() * 1000)}"
+        msg_id = f"msg_{int(time.time() * 1000)}"
+        seq = 0
+        full_content = ""
+        has_sent_msg_header = False
+        has_sent_fc_headers = {}  # tc_id -> fc_id
+        output_index = 0
+        tool_calls_map = {}  # tc_id -> {name, arguments}
+
+        def _send(data: dict):
+            nonlocal seq
+            seq += 1
+            data["sequence_number"] = seq
+            try:
+                self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                raise
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self._send_cors_headers()
+            self.end_headers()
+
+            _send({"type": "response.created", "response": {
+                "id": response_id, "object": "response",
+                "created_at": int(time.time()), "status": "in_progress",
+                "model": original_model, "output": []
+            }})
+
+            for line in gateway.chat_completions_stream(body):
+                try:
+                    if line.startswith(b"data: "):
+                        data_str = line[6:].decode('utf-8').strip()
+                        if data_str == "[DONE]":
+                            break
+                        data = json.loads(data_str)
+                        choices = data.get("choices", [])
+                        if choices:
+                            delta = choices[0].get("delta", {})
+                            # content
+                            reasoning = delta.get("reasoning_content", "")
+                            content = delta.get("content", "")
+                            text_chunk = reasoning + content
+                            # 过滤 </think> 标签
+                            if "</think>" in text_chunk:
+                                think_start = text_chunk.find("</think>")
+                                think_end = text_chunk.find("</think>", think_start) + len("</think>")
+                                text_chunk = text_chunk[:think_start] + text_chunk[think_end:]
+                            text_chunk = text_chunk.replace("</think>", "")
+                            if text_chunk:
+                                if self.verbose and len(full_content) < 200:
+                                    self._log(f"TEXT chunk: {text_chunk[:100]}")
+                            if text_chunk:
+                                if not has_sent_msg_header:
+                                    has_sent_msg_header = True
+                                    _send({"type": "response.output_item.added", "output_index": output_index,
+                                           "item": {"type": "message", "id": msg_id, "role": "assistant", "content": []}})
+                                    _send({"type": "response.content_part.added", "item_id": msg_id,
+                                           "output_index": output_index, "content_index": 0,
+                                           "part": {"type": "output_text", "text": ""}})
+                                full_content += text_chunk
+                                _send({"type": "response.output_text.delta", "item_id": msg_id,
+                                       "output_index": output_index, "content_index": 0, "delta": text_chunk})
+                            # tool_calls
+                            for tc in delta.get("tool_calls", []):
+                                tc_id = tc.get("id", "")
+                                tc_index = tc.get("index", 0)
+                                func = tc.get("function", {})
+                                args_str = func.get("arguments", "")
+                                name = func.get("name", "")
+                                # 始终使用 index 作为 key，因为 id 只在第一个 chunk 出现
+                                key = f"_idx_{tc_index}"
+                                if key not in tool_calls_map:
+                                    tool_calls_map[key] = {"name": name, "arguments": "", "real_id": tc_id}
+                                    fc_id = f"fc_{tc_index}"
+                                    has_sent_fc_headers[key] = fc_id
+                                    output_index += 1
+                                    _send({"type": "response.output_item.added", "output_index": output_index,
+                                           "item": {"type": "function_call", "id": fc_id, "call_id": tc_id,
+                                                    "name": name, "arguments": ""}})
+                                tool_calls_map[key]["arguments"] += args_str
+                                if tc_id:
+                                    tool_calls_map[key]["real_id"] = tc_id
+                                fc_id = has_sent_fc_headers[key]
+                                if args_str:
+                                    _send({"type": "response.function_call_arguments.delta",
+                                           "item_id": fc_id, "output_index": output_index,
+                                           "content_index": 0, "delta": args_str})
+                                if self.verbose:
+                                    self._log(f"TC chunk: key={key}, id={tc_id}, name={name}, args_len={len(args_str)}, total_args_len={len(tool_calls_map[key]['arguments'])}")
+                except json.JSONDecodeError:
+                    if self.verbose:
+                        self._log(f"Non-JSON line: {line[:80]}")
+                except Exception as e:
+                    if self.verbose:
+                        self._log(f"Stream parse error: {e}")
+
+            # 完成 text
+            if has_sent_msg_header:
+                _send({"type": "response.output_text.done", "item_id": msg_id,
+                       "output_index": 0, "content_index": 0,
+                       "text": full_content, "logprobs": []})
+                msg_item = {"type": "message", "id": msg_id, "role": "assistant",
+                            "content": [{"type": "output_text", "text": full_content}]}
+                _send({"type": "response.output_item.done", "output_index": 0, "item": msg_item})
+                final_items = [msg_item]
+            else:
+                final_items = []
+
+            # 完成每个 function_call
+            for key, info in tool_calls_map.items():
+                fc_id = has_sent_fc_headers[key]
+                real_id = info.get("real_id", "")
+                if self.verbose:
+                    self._log(f"TC final: key={key}, id={real_id}, name={info['name']}, args={info['arguments'][:200]}")
+                _send({"type": "response.function_call_arguments.done",
+                       "item_id": fc_id, "output_index": output_index,
+                       "content_index": 0, "arguments": info["arguments"]})
+                fc_item = {"type": "function_call", "id": fc_id, "call_id": real_id,
+                           "name": info["name"], "arguments": info["arguments"]}
+                _send({"type": "response.output_item.done", "output_index": output_index, "item": fc_item})
+                final_items.append(fc_item)
+
+            _send({"type": "response.completed", "response": {
+                "id": response_id, "object": "response",
+                "created_at": int(time.time()), "status": "completed",
+                "model": original_model, "output": final_items
+            }})
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            self.stats.record()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            if self.verbose:
+                self._log("Client disconnected during responses stream")
+        except Exception as e:
+            self.stats.record(error=True)
+            try:
+                error_data = json.dumps({"error": {"message": str(e)}})
+                self.wfile.write(f"data: {error_data}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            self._log_request(start_ts=start_ts, status_code=200,
+                              model_requested=original_model, model_mapped=mapped_model,
+                              is_stream=True)
 
     def _select_gateway(self) -> Tuple[Gateway, str]:
         """根据是否启用 gateway_pool，选择本次请求使用的 Gateway 与 URL。"""
