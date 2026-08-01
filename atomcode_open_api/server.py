@@ -76,8 +76,17 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         else:
             self._respond_json(404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
 
+    # 最大请求体大小（10MB）
+    MAX_BODY_SIZE = 10 * 1024 * 1024
+
     def do_POST(self):
         content_len = int(self.headers.get("Content-Length", 0))
+
+        # 请求体大小限制（在读取之前检查）
+        if content_len > self.MAX_BODY_SIZE:
+            self._respond_json(413, {"error": {"message": "Request body too large", "type": "invalid_request_error"}})
+            return
+
         body = b""
         if content_len > 0:
             remaining = content_len
@@ -111,36 +120,21 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         if self.rate_limiter is not None:
             decision = self.rate_limiter.try_acquire()
             if not decision["allowed"]:
-                if decision["queued"]:
-                    self._respond_json(202, {
-                        "status": "queued",
-                        "queue_position": decision["queue_position"],
-                        "request_id": decision.get("request_id"),
+                # 直接拒绝（429），不使用队列（队列未实现处理逻辑）
+                self._respond_json(429, {
+                    "error": {
                         "message": decision["message"],
-                    })
-                    self._log_request(
-                        start_ts=start_ts,
-                        status_code=202,
-                        model_requested="",
-                        model_mapped="",
-                        is_stream=False,
-                        error_message="queued: rate limited",
-                    )
-                else:
-                    self._respond_json(429, {
-                        "error": {
-                            "message": decision["message"],
-                            "type": "rate_limit_error",
-                        }
-                    })
-                    self._log_request(
-                        start_ts=start_ts,
-                        status_code=429,
-                        model_requested="",
-                        model_mapped="",
-                        is_stream=False,
-                        error_message=decision["message"],
-                    )
+                        "type": "rate_limit_error",
+                    }
+                })
+                self._log_request(
+                    start_ts=start_ts,
+                    status_code=429,
+                    model_requested="",
+                    model_mapped="",
+                    is_stream=False,
+                    error_message=decision["message"],
+                )
                 return
 
         try:
@@ -180,6 +174,14 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             req = json.loads(body)
         except json.JSONDecodeError:
             self._respond_json(400, {"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}})
+            self._log_request(
+                start_ts=start_ts,
+                status_code=400,
+                model_requested="",
+                model_mapped="",
+                is_stream=False,
+                error_message="Invalid JSON body",
+            )
             return
 
         # 映射模型
@@ -321,13 +323,20 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
     def _handle_responses_stream(self, body: bytes, start_ts: float,
                                   original_model: str, mapped_model: str):
         """流式处理 responses 请求：chat/completions delta → responses delta"""
+        status = 200
+        error_message: Optional[str] = None
         gateway, gw_url = self._select_gateway()
         response_id = f"resp_{int(time.time() * 1000)}"
         msg_id = f"msg_{int(time.time() * 1000)}"
         seq = 0
         full_content = ""
+        reasoning_full = ""
         has_sent_msg_header = False
-        has_sent_fc_headers = {}  # tc_id -> fc_id
+        has_sent_reasoning_header = False
+        reason_id = None
+        reasoning_idx = 0
+        msg_idx = 0
+        has_sent_fc_headers = {}  # tc_key -> (fc_id, fc_idx)
         output_index = 0
         tool_calls_map = {}  # tc_id -> {name, arguments}
 
@@ -345,7 +354,6 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
             self._send_cors_headers()
             self.end_headers()
 
@@ -365,30 +373,39 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         choices = data.get("choices", [])
                         if choices:
                             delta = choices[0].get("delta", {})
-                            # content
-                            reasoning = delta.get("reasoning_content", "")
-                            content = delta.get("content", "")
-                            text_chunk = reasoning + content
-                            # 过滤 </think> 标签
-                            if "</think>" in text_chunk:
-                                think_start = text_chunk.find("</think>")
-                                think_end = text_chunk.find("</think>", think_start) + len("</think>")
-                                text_chunk = text_chunk[:think_start] + text_chunk[think_end:]
-                            text_chunk = text_chunk.replace("</think>", "")
-                            if text_chunk:
-                                if self.verbose and len(full_content) < 200:
-                                    self._log(f"TEXT chunk: {text_chunk[:100]}")
-                            if text_chunk:
+                            # 拆分 reasoning 与正文（不能拼接：Codex 会把推理当正文显示并执行）
+                            reasoning = delta.get("reasoning_content") or ""
+                            content = delta.get("content") or ""
+                            # reasoning → 独立 reasoning item（OpenAI Responses API 标准事件）
+                            if reasoning:
+                                if not has_sent_reasoning_header:
+                                    has_sent_reasoning_header = True
+                                    reason_id = f"rs_{int(time.time() * 1000)}"
+                                    reasoning_idx = output_index
+                                    output_index += 1
+                                    _send({"type": "response.output_item.added", "output_index": reasoning_idx,
+                                           "item": {"type": "reasoning", "id": reason_id,
+                                                    "summary": [], "content": []}})
+                                reasoning_full += reasoning
+                                _send({"type": "response.reasoning_summary_text.delta",
+                                       "item_id": reason_id, "output_index": reasoning_idx,
+                                       "content_index": 0, "delta": reasoning})
+                            # content → message item
+                            if content:
                                 if not has_sent_msg_header:
                                     has_sent_msg_header = True
-                                    _send({"type": "response.output_item.added", "output_index": output_index,
+                                    msg_idx = output_index
+                                    output_index += 1
+                                    _send({"type": "response.output_item.added", "output_index": msg_idx,
                                            "item": {"type": "message", "id": msg_id, "role": "assistant", "content": []}})
                                     _send({"type": "response.content_part.added", "item_id": msg_id,
-                                           "output_index": output_index, "content_index": 0,
+                                           "output_index": msg_idx, "content_index": 0,
                                            "part": {"type": "output_text", "text": ""}})
-                                full_content += text_chunk
+                                if self.verbose and len(full_content) < 200:
+                                    self._log(f"TEXT chunk: {content[:100]}")
+                                full_content += content
                                 _send({"type": "response.output_text.delta", "item_id": msg_id,
-                                       "output_index": output_index, "content_index": 0, "delta": text_chunk})
+                                       "output_index": msg_idx, "content_index": 0, "delta": content})
                             # tool_calls
                             for tc in delta.get("tool_calls", []):
                                 tc_id = tc.get("id", "")
@@ -401,18 +418,19 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                                 if key not in tool_calls_map:
                                     tool_calls_map[key] = {"name": name, "arguments": "", "real_id": tc_id}
                                     fc_id = f"fc_{tc_index}"
-                                    has_sent_fc_headers[key] = fc_id
+                                    fc_idx = output_index
                                     output_index += 1
-                                    _send({"type": "response.output_item.added", "output_index": output_index,
+                                    has_sent_fc_headers[key] = (fc_id, fc_idx)
+                                    _send({"type": "response.output_item.added", "output_index": fc_idx,
                                            "item": {"type": "function_call", "id": fc_id, "call_id": tc_id,
                                                     "name": name, "arguments": ""}})
                                 tool_calls_map[key]["arguments"] += args_str
                                 if tc_id:
                                     tool_calls_map[key]["real_id"] = tc_id
-                                fc_id = has_sent_fc_headers[key]
+                                fc_id, fc_idx = has_sent_fc_headers[key]
                                 if args_str:
                                     _send({"type": "response.function_call_arguments.delta",
-                                           "item_id": fc_id, "output_index": output_index,
+                                           "item_id": fc_id, "output_index": fc_idx,
                                            "content_index": 0, "delta": args_str})
                                 if self.verbose:
                                     self._log(f"TC chunk: key={key}, id={tc_id}, name={name}, args_len={len(args_str)}, total_args_len={len(tool_calls_map[key]['arguments'])}")
@@ -423,30 +441,41 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     if self.verbose:
                         self._log(f"Stream parse error: {e}")
 
+            # 完成 reasoning item
+            final_items = []
+            if has_sent_reasoning_header:
+                reasoning_item = {"type": "reasoning", "id": reason_id,
+                                  "summary": [{"type": "summary_text", "text": reasoning_full}],
+                                  "content": []}
+                _send({"type": "response.reasoning_summary_text.done",
+                       "item_id": reason_id, "output_index": reasoning_idx,
+                       "content_index": 0, "text": reasoning_full})
+                _send({"type": "response.output_item.done", "output_index": reasoning_idx,
+                       "item": reasoning_item})
+                final_items.append(reasoning_item)
+
             # 完成 text
             if has_sent_msg_header:
                 _send({"type": "response.output_text.done", "item_id": msg_id,
-                       "output_index": 0, "content_index": 0,
+                       "output_index": msg_idx, "content_index": 0,
                        "text": full_content, "logprobs": []})
                 msg_item = {"type": "message", "id": msg_id, "role": "assistant",
                             "content": [{"type": "output_text", "text": full_content}]}
-                _send({"type": "response.output_item.done", "output_index": 0, "item": msg_item})
-                final_items = [msg_item]
-            else:
-                final_items = []
+                _send({"type": "response.output_item.done", "output_index": msg_idx, "item": msg_item})
+                final_items.append(msg_item)
 
             # 完成每个 function_call
             for key, info in tool_calls_map.items():
-                fc_id = has_sent_fc_headers[key]
+                fc_id, fc_idx = has_sent_fc_headers[key]
                 real_id = info.get("real_id", "")
                 if self.verbose:
                     self._log(f"TC final: key={key}, id={real_id}, name={info['name']}, args={info['arguments'][:200]}")
                 _send({"type": "response.function_call_arguments.done",
-                       "item_id": fc_id, "output_index": output_index,
+                       "item_id": fc_id, "output_index": fc_idx,
                        "content_index": 0, "arguments": info["arguments"]})
                 fc_item = {"type": "function_call", "id": fc_id, "call_id": real_id,
                            "name": info["name"], "arguments": info["arguments"]}
-                _send({"type": "response.output_item.done", "output_index": output_index, "item": fc_item})
+                _send({"type": "response.output_item.done", "output_index": fc_idx, "item": fc_item})
                 final_items.append(fc_item)
 
             _send({"type": "response.completed", "response": {
@@ -462,6 +491,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 self._log("Client disconnected during responses stream")
         except Exception as e:
             self.stats.record(error=True)
+            status = 500
+            error_message = str(e)[:500]
             try:
                 error_data = json.dumps({"error": {"message": str(e)}})
                 self.wfile.write(f"data: {error_data}\n\n".encode())
@@ -470,9 +501,12 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
-            self._log_request(start_ts=start_ts, status_code=200,
+            self._log_request(start_ts=start_ts, status_code=status,
                               model_requested=original_model, model_mapped=mapped_model,
-                              is_stream=True)
+                              is_stream=True,
+                              token_count_prompt=-1,
+                              token_count_completion=-1,
+                              error_message=error_message)
 
     def _select_gateway(self) -> Tuple[Gateway, str]:
         """根据是否启用 gateway_pool，选择本次请求使用的 Gateway 与 URL。"""
@@ -557,7 +591,6 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
             self._send_cors_headers()
             self.end_headers()
 

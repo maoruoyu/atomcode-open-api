@@ -13,7 +13,7 @@ import threading
 
 from . import __version__
 from .auth import require_auth
-from .gateway import Gateway
+from .gateway import CodingPlanGateway, Gateway, is_codingplan_gateway
 from .health_checker import GatewayHealthChecker, GatewayPool
 from .logger_db import default_db_path
 from .models import ModelMapper
@@ -115,33 +115,51 @@ def main():
 
     # 主网关：单网关模式直接用它；多网关模式仍把第一个作为 "主" 用于 banner/fallback
     primary_gateway_url = gw_list[0]
-    gateway = Gateway(
-        access_token=auth.access_token,
-        gateway_url=primary_gateway_url,
-        user_id=auth.user_id,
-    )
 
-    # 多网关：构造 GatewayPool + GatewayHealthChecker
+    # 自动识别通道：llm-api.atomgit.com → CodingPlan（官方签名认证）
+    codingplan_mode = is_codingplan_gateway(primary_gateway_url)
+    if codingplan_mode:
+        gateway = CodingPlanGateway(
+            access_token=auth.access_token,
+            user_id=auth.user_id,
+            gateway_url=primary_gateway_url,
+        )
+    else:
+        gateway = Gateway(
+            access_token=auth.access_token,
+            gateway_url=primary_gateway_url,
+            user_id=auth.user_id,
+        )
+
+    # 多网关：构造 GatewayPool + GatewayHealthChecker（仅 serverless 通道支持故障转移）
     gateway_pool = None
     health_checker = None
     if len(gw_list) > 1:
-        health_checker = GatewayHealthChecker(
-            interval=args.health_interval,
-            timeout=args.health_timeout,
-        )
-        gateway_pool = GatewayPool(
-            gateway_urls=gw_list,
-            access_token=auth.access_token,
-            health_checker=health_checker,
-        )
-        # 启动周期性健康探测
-        health_checker.start(gateway_pool.probe_all)
-        print(f"  Gateways: {len(gw_list)} (failover enabled)", file=sys.stderr)
-        for url in gw_list:
-            print(f"    - {url}", file=sys.stderr)
+        if codingplan_mode:
+            print(
+                "Warning: multi-gateway failover is not supported in CodingPlan mode "
+                "(llm-api). Using the primary gateway only.",
+                file=sys.stderr,
+            )
+        else:
+            health_checker = GatewayHealthChecker(
+                interval=args.health_interval,
+                timeout=args.health_timeout,
+            )
+            gateway_pool = GatewayPool(
+                gateway_urls=gw_list,
+                access_token=auth.access_token,
+                health_checker=health_checker,
+            )
+            # 启动周期性健康探测
+            health_checker.start(gateway_pool.probe_all)
+            print(f"  Gateways: {len(gw_list)} (failover enabled)", file=sys.stderr)
+            for url in gw_list:
+                print(f"    - {url}", file=sys.stderr)
 
-    # 初始化模型映射器
+    # 初始化模型映射器（CodingPlan 通道为直通模式，模型名原样透传）
     model_mapper = ModelMapper()
+    model_mapper.passthrough = codingplan_mode
 
     # 预加载模型列表
     print("Loading models...", file=sys.stderr)

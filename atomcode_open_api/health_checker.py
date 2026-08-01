@@ -135,9 +135,10 @@ class GatewayHealthChecker:
             error = str(e)[:200] or e.__class__.__name__
 
         latency_ms = int((time.monotonic() - start) * 1000)
-        healthy = (200 <= status_code < 500) and error is None
-        # 服务端返回 401/403/404 等也算"可达"，故只有 5xx 与网络错误视为不健康
-        if 500 <= status_code < 600:
+        # 只有 200-399 算健康，401/403/404/5xx 都算不健康
+        healthy = (200 <= status_code < 400) and error is None
+        # 401/403 表示认证失败，404 表示端点不存在，5xx 表示服务器错误
+        if status_code >= 400:
             healthy = False
 
         return {

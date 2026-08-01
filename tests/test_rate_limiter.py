@@ -264,7 +264,8 @@ class TestServerRateLimitIntegration(unittest.TestCase):
         conn.close()
         return out
 
-    def test_429_when_queue_full(self):
+    def test_429_when_rate_limited(self):
+        """限流拒绝路径：服务器不实现队列，令牌耗尽后直接 429 拒绝（不返回 202）。"""
         rl = RateLimiter(rate=0.0, capacity=1, queue_size=1)
         server, port, thread = self._start_server(rl)
         try:
@@ -273,11 +274,10 @@ class TestServerRateLimitIntegration(unittest.TestCase):
             # 让处理器返回 400，避免触达 gateway/model_mapper（用例只关心限流分支）
             s1, _ = self._post(port)
             self.assertEqual(s1, 400)
-            # 第 2 次：queued -> 202
+            # 第 2、3 次：令牌耗尽 -> 直接 429 + rate_limit_error
             s2, b2 = self._post(port)
-            self.assertEqual(s2, 202)
-            self.assertEqual(json.loads(b2)["status"], "queued")
-            # 第 3 次：rejected -> 429
+            self.assertEqual(s2, 429)
+            self.assertIn("rate_limit_error", b2)
             s3, b3 = self._post(port)
             self.assertEqual(s3, 429)
             self.assertIn("rate_limit_error", b3)

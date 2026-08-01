@@ -30,6 +30,8 @@ from atomcode_open_api.logger_db import (  # noqa: E402
     init_db,
     query_stats,
 )
+from atomcode_open_api.rate_limiter import RateLimiter  # noqa: E402
+from atomcode_open_api.server import ProxyHandler, RequestStats  # noqa: E402
 
 
 def _count_rows(db_path: str) -> int:
@@ -37,6 +39,18 @@ def _count_rows(db_path: str) -> int:
     try:
         cur = conn.execute("SELECT COUNT(*) FROM request_logs")
         return cur.fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _fetch_rows(db_path: str) -> list:
+    """按 id 升序返回审计行（dict 形式），便于断言。"""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute(
+            "SELECT status_code, path, error_message, model_requested, method "
+            "FROM request_logs ORDER BY id")]
     finally:
         conn.close()
 
@@ -326,6 +340,148 @@ class TestStatsEndpoint(unittest.TestCase):
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(data["window_hours"], 24)
                 conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+                writer.stop(drain=True, timeout=2.0)
+
+
+class TestRequestAuditE2E(unittest.TestCase):
+    """端到端审计链路：HTTP 请求 → 审计落库 → /stats 可见。"""
+
+    class _FakeGateway:
+        """上游网关替身：用于触发 responses 流式异常路径。"""
+        gateway_url = "https://fake.example.com"
+
+        def chat_completions_stream(self, body):
+            raise RuntimeError("upstream boom")
+
+    class _FakeMapper:
+        def resolve(self, model_name: str) -> str:
+            return model_name
+
+    def _start_server(self, db_path: str, writer: AsyncLogWriter,
+                      *, gateway=None, rate_limiter=None):
+        class _H(ProxyHandler):
+            pass
+
+        _H.gateway = gateway if gateway is not None else self._FakeGateway()
+        _H.model_mapper = self._FakeMapper()
+        _H.stats = RequestStats()
+        _H.auth = None
+        _H.log_writer = writer
+        _H.log_db_path = db_path
+        _H.rate_limiter = rate_limiter
+        _H.gateway_pool = None
+        _H.verbose = False
+        _H.log_message = lambda *a, **kw: None
+
+        server = HTTPServer(("127.0.0.1", 0), _H)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port, thread
+
+    def _post(self, port: int, path: str, body: bytes = b"not-json"):
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", path, body=body,
+                     headers={"Content-Type": "application/json",
+                              "Connection": "close"})
+        resp = conn.getresponse()
+        out = (resp.status, resp.read().decode("utf-8"))
+        conn.close()
+        return out
+
+    def _get_stats(self, port: int):
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/stats?hours=1",
+                     headers={"Connection": "close"})
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        return resp.status, data
+
+    def test_400_and_responses_400_logged_and_stats_visible(self):
+        """400 错误（chat + responses）都落审计库，且 /stats 立即可见。"""
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "log.db")
+            writer = AsyncLogWriter(db, auto_start=False)
+            server, port, thread = self._start_server(db, writer)
+            try:
+                s1, _ = self._post(port, "/v1/chat/completions")
+                self.assertEqual(s1, 400)
+                s2, _ = self._post(port, "/v1/responses")
+                self.assertEqual(s2, 400)
+
+                # /stats 查询前会先 flush，审计数据必须立刻可见
+                st, stats = self._get_stats(port)
+                self.assertEqual(st, 200)
+                self.assertEqual(stats["total_requests"], 2)
+
+                rows = _fetch_rows(db)
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(
+                    sorted(r["path"] for r in rows),
+                    ["/v1/chat/completions", "/v1/responses"],
+                )
+                self.assertTrue(
+                    all(r["status_code"] == 400
+                        and "Invalid JSON body" in (r["error_message"] or "")
+                        for r in rows)
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+                writer.stop(drain=True, timeout=2.0)
+
+    def test_responses_upstream_error_logged_as_500(self):
+        """responses 流式处理中上游异常 → 审计记 500 + error_message（而非 200）。"""
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "log.db")
+            writer = AsyncLogWriter(db, auto_start=False)
+            server, port, thread = self._start_server(db, writer)
+            try:
+                body = json.dumps({"model": "some-model", "input": "hello"}).encode()
+                s, resp_body = self._post(port, "/v1/responses", body=body)
+                # SSE 头已发送，HTTP 状态固定 200；错误在事件流中体现
+                self.assertEqual(s, 200)
+                self.assertIn("upstream boom", resp_body)
+                writer.flush_now()
+                rows = _fetch_rows(db)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["status_code"], 500)
+                self.assertEqual(rows[0]["path"], "/v1/responses")
+                self.assertEqual(rows[0]["model_requested"], "some-model")
+                self.assertIn("upstream boom", rows[0]["error_message"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+                writer.stop(drain=True, timeout=2.0)
+
+    def test_429_rate_limited_is_logged(self):
+        """限流拒绝(429)必须写入审计日志。"""
+        rl = RateLimiter(rate=0.0, capacity=1, queue_size=1)
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "log.db")
+            writer = AsyncLogWriter(db, auto_start=False)
+            server, port, thread = self._start_server(db, writer, rate_limiter=rl)
+            try:
+                s1, _ = self._post(port, "/v1/chat/completions")  # 放行 → 400
+                self.assertEqual(s1, 400)
+                s2, b2 = self._post(port, "/v1/chat/completions")  # 限流 → 429
+                self.assertEqual(s2, 429)
+                self.assertIn("rate_limit_error", b2)
+
+                writer.flush_now()
+                rows = _fetch_rows(db)
+                self.assertEqual(len(rows), 2)
+                by_code = {r["status_code"]: r for r in rows}
+                self.assertIn(400, by_code)
+                self.assertIn(429, by_code)
+                self.assertTrue(by_code[429]["error_message"])
             finally:
                 server.shutdown()
                 server.server_close()

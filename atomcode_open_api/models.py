@@ -31,6 +31,8 @@ class ModelMapper:
     def __init__(self):
         self._aliases: Dict[str, str] = dict(KNOWN_ALIASES)
         self._all_models: list = []
+        # 直通模式（CodingPlan 通道）: 模型名原样透传，不做别名改写
+        self.passthrough: bool = False
 
     def update_from_api(self, models_data: Dict) -> int:
         """
@@ -66,6 +68,10 @@ class ModelMapper:
         Returns:
             网关支持的模型全名
         """
+        # 直通模式（CodingPlan 通道）: 模型名原样透传
+        if self.passthrough:
+            return model_name
+
         # 精确匹配
         if model_name in self._aliases:
             return self._aliases[model_name]
@@ -76,10 +82,20 @@ class ModelMapper:
             if alias.lower() == lower:
                 return full
 
-        # 部分匹配（用户输入包含在某个模型名中）
+        # 部分匹配（评分：匹配度越高越好）
+        best_match = None
+        best_score = 0
         for model_id in self._all_models:
-            if lower in model_id.lower():
-                return model_id
+            model_lower = model_id.lower()
+            if lower in model_lower:
+                # 评分：匹配长度 / 模型名长度
+                score = len(lower) / len(model_lower)
+                if score > best_score:
+                    best_score = score
+                    best_match = model_id
+
+        if best_match:
+            return best_match
 
         # 原样返回
         return model_name

@@ -8,9 +8,18 @@ English | [中文](./README.md)
 
 ## What is this?
 
-AtomCode provides a free CodingPlan with access to multiple LLMs including DeepSeek, GLM, and Qwen. This project wraps those credits into a standard OpenAI-compatible API, so any tool that supports the OpenAI API can use them directly.
+AtomCode provides a free CodingPlan with access to multiple LLMs (DeepSeek, GLM, Qwen, etc.). This project wraps those credits into a standard OpenAI-compatible API, so any tool that supports the OpenAI API / Responses API (Codex CLI, Cline, Roo, OpenCode, Cursor, ...) can use them directly.
+
+Two gateway modes are supported:
+
+| Mode | Gateway | Notes |
+|------|---------|-------|
+| Official gateway (default) | `https://api-ai.gitcode.com` | Official atomcode client channel, 26+ models, Pro quota |
+| CodingPlan direct | `-g https://llm-api.atomgit.com` | Direct llm-api access, no official client needed, static model list, Lite quota |
 
 ## Supported Models
+
+**Official gateway mode** (call `/v1/models` for the full list):
 
 | Model | Description | Context |
 |-------|-------------|---------|
@@ -20,7 +29,15 @@ AtomCode provides a free CodingPlan with access to multiple LLMs including DeepS
 | `zai-org/GLM-5` / `GLM-5.1` | Zhipu AI | 64K |
 | `Qwen/Qwen3-235B-A22B` | Qwen large MoE | 128K |
 | `MoonshotAI/Kimi-K2.6` / `K2.7-Code` | Moonshot | 128K |
-| ... and more | Call `/v1/models` for full list | |
+
+**CodingPlan direct mode** (`-g https://llm-api.atomgit.com`, model names pass through — do NOT use full names):
+
+| Model | Description | Context |
+|-------|-------------|---------|
+| `deepseek-v4-flash` | Fast inference (with reasoning) | 1M |
+| `Qwen/Qwen3-VL-8B-Instruct` | Multimodal | 8K |
+
+> ⚠️ In direct mode, using full names (e.g. `deepseek-ai/DeepSeek-V4-Flash`) returns 403.
 
 ## Quick Start
 
@@ -29,38 +46,86 @@ AtomCode provides a free CodingPlan with access to multiple LLMs including DeepS
 - Python 3.9+
 - AtomCode installed and logged in (`~/.atomcode/auth.toml` must exist)
 
-### Install & Run
+### Install
 
 ```bash
-git clone https://github.com/your-username/atomcode-open-api.git
+git clone https://github.com/maoruoyu/atomcode-open-api.git
 cd atomcode-open-api
 pip install -e .
+```
+
+### Run
+
+Official gateway (default, 26+ models):
+
+```bash
 atomcode-open-api
 ```
 
-### Use with OpenAI SDK
+CodingPlan direct (no official client needed, Lite quota):
+
+```bash
+atomcode-open-api -g https://llm-api.atomgit.com
+```
+
+Output:
+
+```
+============================================================
+  AtomCode Open API v1.0.0
+============================================================
+  Local:   http://127.0.0.1:8899
+  Gateway: https://llm-api.atomgit.com
+  Models:  2 available
+  Token:   expires in 1d 21h
+============================================================
+
+  Use with any OpenAI-compatible client:
+    base_url = http://127.0.0.1:8899/v1
+    api_key  = any-string
+```
+
+### Usage
+
+#### Python (openai SDK)
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:8899/v1",
-    api_key="anything",
+    api_key="anything",  # any value works
 )
 
 response = client.chat.completions.create(
-    model="deepseek-ai/DeepSeek-V4-Flash",
-    messages=[{"role": "user", "content": "Hello!"}],
+    model="deepseek-v4-flash",  # direct mode; official mode uses deepseek-ai/DeepSeek-V4-Flash
+    messages=[{"role": "user", "content": "Introduce yourself in one sentence"}],
 )
 print(response.choices[0].message.content)
 ```
 
-### Use with curl
+#### curl
 
 ```bash
 curl http://127.0.0.1:8899/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"deepseek-ai/DeepSeek-V4-Flash","messages":[{"role":"user","content":"hello"}]}'
+  -d '{
+    "model": "deepseek-v4-flash",
+    "messages": [{"role": "user", "content": "hello"}]
+  }'
+```
+
+#### Streaming
+
+```python
+stream = client.chat.completions.create(
+    model="deepseek-v4-flash",
+    messages=[{"role": "user", "content": "Write a poem"}],
+    stream=True,
+)
+for chunk in stream:
+    if chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="")
 ```
 
 ## CLI Options
@@ -68,24 +133,184 @@ curl http://127.0.0.1:8899/v1/chat/completions \
 ```
 atomcode-open-api [-p PORT] [-H HOST] [-g GATEWAY] [-v]
 
-  -p, --port PORT      Listen port (default: 8899)
-  -H, --host HOST      Listen address (default: 127.0.0.1)
+Options:
+  -p, --port PORT      Listening port (default: 8899)
+  -H, --host HOST      Bind address (default: 127.0.0.1)
   -g, --gateway URL    Gateway URL (default: https://api-ai.gitcode.com)
   -v, --verbose        Verbose logging
+  --version            Show version
 ```
+
+## API Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/v1/models` | List available models |
+| `POST` | `/v1/chat/completions` | Chat completions (streaming + function calling) |
+| `POST` | `/v1/responses` | Codex CLI compatible responses endpoint (streaming reasoning) |
+| `GET` | `/health` | Health check and stats |
+| `GET` | `/stats?hours=N` | Audit aggregates (total, success rate, p95 latency, top models, error breakdown) |
+| `GET` | `/` | Web status page |
 
 ## How It Works
 
-1. **Auth**: Reads OAuth token from `~/.atomcode/auth.toml`
-2. **Signing**: Adds `X-AtomCode-*` signature headers to each request
-3. **Model mapping**: Maps short names (e.g. `deepseek-v4-flash`) to full names (e.g. `deepseek-ai/DeepSeek-V4-Flash`) to bypass "AtomCode exclusive" restrictions
-4. **Proxy**: Forwards requests to the AtomCode API gateway, returns standard OpenAI format responses
+```
+┌─────────────────┐     OpenAI API      ┌──────────────────┐    signed request  ┌──────────────────┐
+│  Your tools     │ ─────────────────→  │  atomcode-open-   │ ────────────────→ │ api-ai.gitcode.com│
+│  (Codex CLI,    │  POST /v1/chat/...  │  api (this repo)  │  X-AtomCode-*     │ (official, 26 models)│
+│   Cline, etc.)  │ ←─────────────────  │  port 8899        │ ←──────────────── │                  │
+└─────────────────┘    standard reply   └──────────────────┘   gateway reply    └──────────────────┘
+                                                │
+                                                │  -g https://llm-api.atomgit.com (direct mode)
+                                                ▼
+                                        ┌──────────────────┐
+                                        │ llm-api.atomgit  │  no official client, 2 models
+                                        │ (CodingPlan direct)│ Lite quota
+                                        └──────────────────┘
+```
 
-## Quota
+Pipeline:
 
-- CodingPlan Pro: 1000 calls per 5-hour window
-- Token validity: 7 days (re-login in AtomCode after expiry)
-- Check `GET /health` for current usage
+1. **Auth**: read OAuth token from `~/.atomcode/auth.toml`
+2. **Signing**: official v1 algorithm (master key XOR + HKDF dynamic salt + canonical message) → `X-AtomCode-*` headers
+3. **Model mapping**: official mode maps short names to full names; direct mode passes through
+4. **Forwarding**: proxy to the selected gateway, return standard OpenAI format
+5. **Audit**: every request is asynchronously persisted to SQLite; aggregate via `/stats`
+
+## Audit Logging
+
+- All requests (chat / responses / errors / 429 rate-limited) are written to SQLite: `~/.atomcode_open_api/request_logs.db`
+- Fields: `endpoint, status_code, model_requested, model_mapped, is_stream, latency_ms, error_message, gateway_used, token stats`
+- Aggregates: `GET /stats?hours=24` → success rate, p95 latency, top models, error breakdown
+- Async batched writes; auto-drain on shutdown
+
+## Codex CLI Compatibility
+
+Codex CLI uses the `/v1/responses` endpoint; this proxy handles the format conversion automatically:
+
+| Feature | Chat Completions | Responses (Codex) |
+|---------|------------------|-------------------|
+| Endpoint | `/v1/chat/completions` | `/v1/responses` |
+| Message format | `messages` array | `input` array |
+| Tool format | `tools` (nested) | `tools` (flat) |
+| Streaming events | `choices[].delta` | `response.output_text.delta` |
+
+Automatic handling:
+
+1. **Request**: `input` → `messages`, `developer` → `system`, `function_call_output` → `tool`
+2. **Tools**: flat `{name, ...}` → nested `{function: {name, ...}}`
+3. **Response**: chat/completions delta → responses delta events
+4. **Reasoning separation**: upstream `reasoning_content` becomes a dedicated `reasoning` item (`response.reasoning_summary_text.delta`) — never merged into the visible text (shown as the grey thinking block in Codex)
+5. **Tool calls**: correct `index` tracking for streaming tool_calls
+
+### Codex CLI setup
+
+```bash
+# start the proxy (direct mode)
+atomcode-open-api -g https://llm-api.atomgit.com
+
+# ~/.codex/config.toml
+model = "deepseek-v4-flash"
+model_provider = "atomcode"
+
+[model_providers.atomcode]
+name = "atomcode"
+base_url = "http://127.0.0.1:8899/v1"
+wire_api = "responses"
+env_key = "ATOMCODE_API_KEY"
+```
+
+```bash
+# env var (any value, proxy does not validate)
+set ATOMCODE_API_KEY=***
+codex exec "Reply with exactly: PONG"
+```
+
+## Quotas
+
+| Tier | Quota | Window |
+|------|-------|--------|
+| CodingPlan Lite (direct) | 800 tokens | rolling 5h |
+| CodingPlan Pro (official) | 1000 calls | rolling 5h |
+
+- Quota check: official `status-v2` API (`codingplan_free.current_usage`)
+- Token lifetime ~2 days (re-login in AtomCode and restart the proxy when expired)
+
+## FAQ
+
+### Token expired?
+
+Re-login in AtomCode and restart the proxy — the new token is picked up automatically.
+
+### 403 errors?
+
+- Direct mode: must use short names (`deepseek-v4-flash`), never full names
+- Official mode: must use full model names from `/v1/models`
+
+### Rate limited / quota exhausted?
+
+- Lite: 800 tokens per 5h; wait for the window reset (see `reset_at` in `status-v2`)
+- Switch gateway with `-g`; multi-gateway failover is serverless-only
+
+### Access from LAN?
+
+```bash
+atomcode-open-api -H 0.0.0.0
+```
+
+### Function calling?
+
+Yes — transparent proxy; support depends on the upstream model.
+
+## Known Limitations
+
+- Rate limiter queue is not wired up; exhaustion returns 429 directly
+- SSL verification disabled (`CERT_NONE`)
+- No log search/filter/export endpoints yet
+- No automatic token refresh on expiry
+
+## Development
+
+```bash
+git clone https://github.com/maoruoyu/atomcode-open-api.git
+cd atomcode-open-api
+pip install -e ".[dev]"
+python -m pytest          # 82 tests, all passing
+```
+
+Test coverage: signing vectors (official v1 algorithm), CodingPlan gateway header construction, audit E2E, rate limiting, health checks, responses streaming conversion (incl. reasoning separation regression).
+
+## Project Structure
+
+```
+atomcode-open-api/
+├── atomcode_open_api/
+│   ├── __init__.py      # version
+│   ├── auth.py          # OAuth credential loading
+│   ├── signing.py       # official v1 request signing (HKDF dynamic salt)
+│   ├── gateway.py       # gateways (Gateway + CodingPlanGateway)
+│   ├── models.py        # model name mapping
+│   ├── server.py        # HTTP proxy (chat / responses / audit)
+│   ├── logger_db.py     # audit SQLite async writer
+│   ├── rate_limiter.py  # token bucket rate limiting
+│   ├── health_checker.py# health / quota monitoring
+│   └── cli.py           # CLI entry point
+├── tests/               # 82 unit tests
+├── pyproject.toml
+├── README.md            # 中文文档
+├── README_EN.md         # English docs
+└── LICENSE              # MIT License
+```
+
+## Credits
+
+- [AtomCode](https://atomgit.com/atomgit_atomcode/atomcode) — 100% AI-generated open-source coding agent
+- [DeepSeek](https://deepseek.com) — powerful reasoning models
+- [Zhipu AI](https://zhipuai.cn) — GLM models
+
+## Disclaimer
+
+For learning purposes only. Please comply with AtomCode's terms of service and the CodingPlan service agreement. This project is not affiliated with AtomCode.
 
 ## License
 
