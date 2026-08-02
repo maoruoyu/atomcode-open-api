@@ -325,7 +325,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         """流式处理 responses 请求：chat/completions delta → responses delta"""
         status = 200
         error_message: Optional[str] = None
-        gateway, gw_url = self._select_gateway()
+        gateway, gw_url = self._select_gateway(original_model)
         response_id = f"resp_{int(time.time() * 1000)}"
         msg_id = f"msg_{int(time.time() * 1000)}"
         seq = 0
@@ -508,8 +508,22 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                               token_count_completion=-1,
                               error_message=error_message)
 
-    def _select_gateway(self) -> Tuple[Gateway, str]:
-        """根据是否启用 gateway_pool，选择本次请求使用的 Gateway 与 URL。"""
+    def _select_gateway(self, model: str = "") -> Tuple[Gateway, str]:
+        """根据是否启用 gateway_pool / 模型路由，选择本次请求使用的 Gateway 与 URL。
+
+        优先级: 模型前缀路由 (route_gateways) > gateway_pool > 默认网关
+        """
+        # 按模型路由: 最长前缀匹配
+        route_gateways = getattr(self, "route_gateways", {}) or {}
+        if route_gateways:
+            best_prefix = ""
+            best_gw = None
+            for prefix, gw in route_gateways.items():
+                if model.startswith(prefix) and len(prefix) > len(best_prefix):
+                    best_prefix = prefix
+                    best_gw = gw
+            if best_gw is not None:
+                return best_gw, best_gw.gateway_url
         if self.gateway_pool is not None:
             url = self.gateway_pool.select()
             return self.gateway_pool.get_gateway(url), url
@@ -521,7 +535,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         prompt_tokens: Optional[int] = None
         completion_tokens: Optional[int] = None
         error_message: Optional[str] = None
-        gateway, gw_url = self._select_gateway()
+        gateway, gw_url = self._select_gateway(original_model)
         req_start = time.monotonic()
         try:
             status, resp_body = gateway.chat_completions(body)
@@ -585,7 +599,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         """处理流式请求"""
         status = 200
         error_message: Optional[str] = None
-        gateway, gw_url = self._select_gateway()
+        gateway, gw_url = self._select_gateway(original_model)
         req_start = time.monotonic()
         try:
             self.send_response(200)
@@ -632,6 +646,27 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         """处理 /v1/models 请求"""
         try:
             models_data = self.gateway.fetch_models()
+            # 路由模式下合并所有上游的模型列表（去重）
+            route_gateways = getattr(self, "route_gateways", {}) or {}
+            if route_gateways:
+                seen = set()
+                merged = []
+                for m in models_data.get("data", []):
+                    mid = m.get("id", "")
+                    if mid not in seen:
+                        seen.add(mid)
+                        merged.append(m)
+                for gw in route_gateways.values():
+                    try:
+                        gw_data = gw.fetch_models()
+                        for m in gw_data.get("data", []):
+                            mid = m.get("id", "")
+                            if mid not in seen:
+                                seen.add(mid)
+                                merged.append(m)
+                    except Exception:
+                        continue
+                models_data = {"object": "list", "data": merged}
             self.model_mapper.update_from_api(models_data)
             self._respond_json(200, self.model_mapper.get_openai_models_response())
         except GatewayError as e:
@@ -783,11 +818,12 @@ api_key:  any-string (ignored)
 
 
 def create_handler_class(gateway: Gateway, model_mapper: ModelMapper,
-                         auth: AuthInfo, verbose: bool = False,
-                         log_db_path: Optional[str] = None,
+                         auth=None, verbose: bool = False,
+                         log_db_path=None,
                          log_writer: Optional[AsyncLogWriter] = None,
                          rate_limiter: Optional[RateLimiter] = None,
-                         gateway_pool: Optional[GatewayPool] = None):
+                         gateway_pool: Optional[GatewayPool] = None,
+                         route_gateways: Optional[dict] = None):
     """
     创建绑定了依赖的请求处理器类
 
@@ -822,6 +858,7 @@ def create_handler_class(gateway: Gateway, model_mapper: ModelMapper,
     BoundHandler.log_db_path = db_path
     BoundHandler.rate_limiter = rate_limiter
     BoundHandler.gateway_pool = gateway_pool
+    BoundHandler.route_gateways = route_gateways or {}
     BoundHandler.verbose = verbose
 
     return BoundHandler, stats, log_writer

@@ -77,6 +77,11 @@ def main():
         help="透传模式的上游 API Key（Authorization: Bearer <key>；官方通道忽略）"
     )
     parser.add_argument(
+        "--route", action="append", default=[],
+        metavar="PREFIX=URL",
+        help="模型前缀路由: 模型名以 PREFIX 开头时转发到对应 URL（可多次指定，最长前缀优先）"
+    )
+    parser.add_argument(
         "--health-interval", type=float, default=30.0,
         help="多网关健康探测周期，秒 (default: 30.0)"
     )
@@ -206,6 +211,25 @@ def main():
         rate_limiter = None
         print("  Rate limit: disabled", file=sys.stderr)
 
+    # 模型前缀路由: 解析 --route "PREFIX=URL" → {PREFIX: PassthroughGateway}
+    route_gateways = {}
+    for r in args.route:
+        if "=" not in r:
+            print(f"Warning: 忽略无效路由 '{r}' (格式: PREFIX=URL)", file=sys.stderr)
+            continue
+        prefix, rurl = r.split("=", 1)
+        prefix, rurl = prefix.strip(), rurl.strip()
+        if not prefix or not rurl:
+            continue
+        route_gateways[prefix] = PassthroughGateway(
+            access_token=args.api_key,
+            gateway_url=rurl,
+        )
+    if route_gateways:
+        print("  Model routes:", file=sys.stderr)
+        for p, gw in route_gateways.items():
+            print(f"    {p}* -> {gw.gateway_url}", file=sys.stderr)
+
     # 创建处理器（含异步日志写入器、可选限流器与可选网关池）
     handler_class, stats, log_writer = create_handler_class(
         gateway=gateway,
@@ -215,6 +239,7 @@ def main():
         log_db_path=args.log_db,
         rate_limiter=rate_limiter,
         gateway_pool=gateway_pool,
+        route_gateways=route_gateways,
     )
 
     # 创建服务器（允许端口复用）
