@@ -56,6 +56,23 @@ class GatewayError(Exception):
         super().__init__(f"HTTP {status}: {code} - {message}")
 
 
+def is_codingplan_gateway(url: str) -> bool:
+    """判断是否为 CodingPlan 网关 (llm-api.atomgit.com)"""
+    return "llm-api.atomgit.com" in (url or "").lower()
+
+
+def is_passthrough_gateway(url: str) -> bool:
+    """判断是否应使用透传网关（非 AtomCode 官方网关即透传）
+
+    AtomCode 官方网关: api-ai.gitcode.com (serverless) / llm-api.atomgit.com (CodingPlan)
+    其他任何 URL（localhost、内网、第三方 OpenAI 兼容服务）→ 透传。
+    """
+    u = (url or "").rstrip("/").lower()
+    if "api-ai.gitcode.com" in u or "llm-api.atomgit.com" in u:
+        return False
+    return True
+
+
 class Gateway:
     """AtomCode API 网关客户端"""
 
@@ -180,6 +197,26 @@ class Gateway:
             self.latency_ms = -1
             yield f'data: {json.dumps({"error": {"message": str(e)}})}'.encode()
             yield b"data: [DONE]"
+
+
+class PassthroughGateway(Gateway):
+    """
+    OpenAI 兼容上游透传网关（无 AtomCode 签名）
+
+    用于接入任意 OpenAI 兼容服务:
+      - 本地网关 (9router 等)
+      - 网页版逆向项目 (qwen-free-api / deepseek-free-api 等)
+    仅透传 Authorization（可选），不加任何 AtomCode 签名头，
+    /v1/chat/completions 与 /v1/models 均由上游原生提供。
+    """
+
+    def _build_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.access_token:
+            headers["Authorization"] = f"Bearer {self.access_token}"
+        if extra:
+            headers.update(extra)
+        return headers
 
 
 class CodingPlanGateway:
@@ -355,8 +392,3 @@ class CodingPlanGateway:
             self.latency_ms = -1
             yield f'data: {json.dumps({"error": {"message": str(e)}})}'.encode()
             yield b"data: [DONE]"
-
-
-def is_codingplan_gateway(gateway_url: str) -> bool:
-    """判断网关地址是否为 CodingPlan 通道（llm-api）"""
-    return "llm-api.atomgit.com" in (gateway_url or "")

@@ -678,7 +678,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             "tokens": self.stats.total_tokens,
             "errors": self.stats.errors,
             "uptime": self.stats.uptime_display,
-            "token_expires_in": self.auth.remaining_display,
+            "token_expires_in": self.auth.remaining_display if self.auth is not None else "n/a",
             "rate_limit": (
                 self.rate_limiter.stats() if self.rate_limiter is not None
                 else {"enabled": False}
@@ -714,7 +714,7 @@ api_key:  any-string (ignored)
 <li>Requests: {self.stats.total_requests}</li>
 <li>Tokens: {self.stats.total_tokens}</li>
 <li>Uptime: {self.stats.uptime_display}</li>
-<li>Token expires: {self.auth.remaining_display}</li>
+<li>Token expires: {self.auth.remaining_display if self.auth is not None else 'n/a'}</li>
 </ul>
 </body>
 </html>"""

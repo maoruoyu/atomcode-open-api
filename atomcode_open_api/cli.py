@@ -13,7 +13,13 @@ import threading
 
 from . import __version__
 from .auth import require_auth
-from .gateway import CodingPlanGateway, Gateway, is_codingplan_gateway
+from .gateway import (
+    CodingPlanGateway,
+    Gateway,
+    PassthroughGateway,
+    is_codingplan_gateway,
+    is_passthrough_gateway,
+)
 from .health_checker import GatewayHealthChecker, GatewayPool
 from .logger_db import default_db_path
 from .models import ModelMapper
@@ -29,17 +35,15 @@ def print_banner(gateway_url: str, port: int, model_count: int, auth, stats=None
     print(f"  Local:   http://127.0.0.1:{port}", file=sys.stderr)
     print(f"  Gateway: {gateway_url}", file=sys.stderr)
     print(f"  Models:  {model_count} available", file=sys.stderr)
-    print(f"  Token:   expires in {auth.remaining_display}", file=sys.stderr)
+    if auth is not None:
+        print(f"  Token:   expires in {auth.remaining_display}", file=sys.stderr)
     print(f"{'=' * 60}", file=sys.stderr)
     print(f"\n  Use with any OpenAI-compatible client:", file=sys.stderr)
     print(f"    base_url = http://127.0.0.1:{port}/v1", file=sys.stderr)
     print(f"    api_key  = any-string", file=sys.stderr)
     print(f"\n  Popular models:", file=sys.stderr)
-    print(f"    deepseek-ai/DeepSeek-V4-Flash  (fast, 1M ctx)", file=sys.stderr)
-    print(f"    deepseek-ai/DeepSeek-R1        (reasoning)", file=sys.stderr)
-    print(f"    zai-org/GLM-5.1                (Zhipu)", file=sys.stderr)
-    print(f"    Qwen/Qwen3-235B-A22B           (large MoE)", file=sys.stderr)
-    print(f"    MoonshotAI/Kimi-K2.6           (Moonshot)", file=sys.stderr)
+    print(f"    按需调用 /v1/models 获取完整列表", file=sys.stderr)
+    print(f"    (直连/透传模式下模型名以网关返回为准)", file=sys.stderr)
     print(f"\n  Endpoints:", file=sys.stderr)
     print(f"    GET  /v1/models    - List models", file=sys.stderr)
     print(f"    POST /v1/chat/completions - Chat", file=sys.stderr)
@@ -103,9 +107,6 @@ def main():
 
     args = parser.parse_args()
 
-    # 加载认证
-    auth = require_auth()
-
     # 解析网关参数（保持向后兼容：args.gateway 既可能是单个字符串也可能是列表）
     gw_list = args.gateway if isinstance(args.gateway, list) else [args.gateway]
     gw_list = [g for g in gw_list if g]
@@ -116,12 +117,28 @@ def main():
     # 主网关：单网关模式直接用它；多网关模式仍把第一个作为 "主" 用于 banner/fallback
     primary_gateway_url = gw_list[0]
 
+    # 加载认证（透传模式不强制：本地/第三方网关可能不需要 AtomCode 登录）
+    passthrough_mode = is_passthrough_gateway(primary_gateway_url)
+    if passthrough_mode:
+        from .auth import load_auth
+        auth = load_auth()  # 可能为 None
+        if auth is None:
+            print("Warning: no AtomCode auth found; passthrough gateway may need its own key",
+                  file=sys.stderr)
+    else:
+        auth = require_auth()
+
     # 自动识别通道：llm-api.atomgit.com → CodingPlan（官方签名认证）
     codingplan_mode = is_codingplan_gateway(primary_gateway_url)
     if codingplan_mode:
         gateway = CodingPlanGateway(
             access_token=auth.access_token,
             user_id=auth.user_id,
+            gateway_url=primary_gateway_url,
+        )
+    elif passthrough_mode:
+        gateway = PassthroughGateway(
+            access_token=auth.access_token if auth else "",
             gateway_url=primary_gateway_url,
         )
     else:
@@ -157,9 +174,9 @@ def main():
             for url in gw_list:
                 print(f"    - {url}", file=sys.stderr)
 
-    # 初始化模型映射器（CodingPlan 通道为直通模式，模型名原样透传）
+    # 初始化模型映射器（CodingPlan / 透传通道为直通模式，模型名原样透传）
     model_mapper = ModelMapper()
-    model_mapper.passthrough = codingplan_mode
+    model_mapper.passthrough = codingplan_mode or passthrough_mode
 
     # 预加载模型列表
     print("Loading models...", file=sys.stderr)
