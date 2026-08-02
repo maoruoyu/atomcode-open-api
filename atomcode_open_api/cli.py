@@ -73,6 +73,10 @@ def main():
         help="AtomCode API 网关地址（可指定多个以启用故障转移）"
     )
     parser.add_argument(
+        "-k", "--api-key", default="",
+        help="透传模式的上游 API Key（Authorization: Bearer <key>；官方通道忽略）"
+    )
+    parser.add_argument(
         "--health-interval", type=float, default=30.0,
         help="多网关健康探测周期，秒 (default: 30.0)"
     )
@@ -138,7 +142,7 @@ def main():
         )
     elif passthrough_mode:
         gateway = PassthroughGateway(
-            access_token=auth.access_token if auth else "",
+            access_token=args.api_key or (auth.access_token if auth else ""),
             gateway_url=primary_gateway_url,
         )
     else:

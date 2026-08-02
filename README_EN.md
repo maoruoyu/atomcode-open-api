@@ -16,6 +16,7 @@ Two gateway modes are supported:
 |------|---------|-------|
 | Official gateway (default) | `https://api-ai.gitcode.com` | Official atomcode client channel, 26+ models, Pro quota |
 | CodingPlan direct | `-g https://llm-api.atomgit.com` | Direct llm-api access, no official client needed, static model list, Lite quota |
+| Passthrough (any upstream) | `-g <any OpenAI-compatible URL>` | Local gateways / web-scrape reverse proxies / third-party APIs; model names pass through |
 
 ## Supported Models
 
@@ -66,6 +67,12 @@ CodingPlan direct (no official client needed, Lite quota):
 
 ```bash
 atomcode-open-api -g https://llm-api.atomgit.com
+```
+
+Passthrough to any OpenAI-compatible upstream (local gateway / web reverse proxy / third-party API, no AtomCode login required):
+
+```bash
+atomcode-open-api -g http://127.0.0.1:8000
 ```
 
 Output:
@@ -225,6 +232,56 @@ env_key = "ATOMCODE_API_KEY"
 set ATOMCODE_API_KEY=***
 codex exec "Reply with exactly: PONG"
 ```
+
+## Passthrough Mode Guide
+
+Passthrough mode forwards requests verbatim to any OpenAI-compatible upstream. Adding a new source is just one `-g` flag — no code changes.
+
+### 1. DeepSeek Web (free, reverse-engineered channel)
+
+Use the open-source project [deepseek-free-api](https://github.com/Fly143/deepseek-free-api) (pure-HTTP reverse proxy for chat.deepseek.com; supports Responses API / tool calling / PoW auto-solving / token auto-refresh).
+
+```bash
+git clone https://github.com/Fly143/deepseek-free-api.git
+cd deepseek-free-api
+pip install -r requirements.txt
+python proxy.py          # service on http://127.0.0.1:8000
+```
+
+Configure an account (either way):
+
+**Option A: account/password login (recommended, auto token refresh)**
+Open `http://127.0.0.1:8000/admin` (default admin/admin), log in with your DeepSeek web phone/email.
+
+**Option B: cURL import (password not saved; manual token refresh on expiry)**
+1. Open chat.deepseek.com and log in
+2. Press F12 → Network tab
+3. Send any message, find the completion request
+4. Right-click → Copy as cURL, paste into the admin panel API config
+
+Start this proxy:
+
+```bash
+atomcode-open-api -g http://127.0.0.1:8000
+```
+
+Available models (see /v1/models): `deepseek-default`, `deepseek-reasoner` (deep thinking), `deepseek-search` (web search), `deepseek-expert`, `deepseek-vision` (image), etc.
+
+> ⚠️ DeepSeek monitors strictly: keep concurrency ≤ 2 per account or the account gets banned for 1 day; use 2-3 accounts with rotation. Do NOT click "test connection" in clients.
+
+### 2. Local gateway (e.g. 9router)
+
+```bash
+atomcode-open-api -g http://127.0.0.1:20128
+```
+
+### 3. Third-party OpenAI-compatible API (with key)
+
+```bash
+atomcode-open-api -g https://api.example.com -k sk-xxx
+```
+
+> Passthrough mode does not require AtomCode login (starts fine without `~/.atomcode/auth.toml`).
 
 ## Quotas
 

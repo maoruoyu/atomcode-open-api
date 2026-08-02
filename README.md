@@ -10,12 +10,13 @@
 
 AtomCode 提供免费的 CodingPlan，包含 DeepSeek、GLM、Qwen 等多个大模型的调用额度。本项目将这些额度包装成标准的 OpenAI 兼容 API，让任何支持 OpenAI API / Responses API 的工具（Codex CLI、Cline、Roo、OpenCode、Cursor 等）都能直接使用。
 
-支持两种网关模式：
+支持三种网关模式：
 
 | 模式 | 网关 | 说明 |
 |------|------|------|
 | 官方网关 (默认) | `https://api-ai.gitcode.com` | 走官方 atomcode 客户端通道，26+ 模型，Pro 配额 |
 | CodingPlan 直连 | `-g https://llm-api.atomgit.com` | 免客户端直连 llm-api，静态模型列表，Lite 配额 |
+| 透传 (任意上游) | `-g <任意 OpenAI 兼容地址>` | 接入本地网关 / 网页版逆向 / 第三方 API，模型名原样透传 |
 
 ## 支持的模型
 
@@ -38,6 +39,9 @@ AtomCode 提供免费的 CodingPlan，包含 DeepSeek、GLM、Qwen 等多个大�
 | `Qwen/Qwen3-VL-8B-Instruct` | 多模态 | 8K |
 
 > ⚠️ 直连模式下使用全名（如 `deepseek-ai/DeepSeek-V4-Flash`）会返回 403。
+
+**透传模式**（`-g <任意 OpenAI 兼容地址>`）：模型以网关返回为准，原样透传。
+常见接入源见下方 [透传模式接入指南](#透传模式接入指南)。
 
 ## 快速开始
 
@@ -66,6 +70,12 @@ CodingPlan 直连（免官方客户端，Lite 配额）：
 
 ```bash
 atomcode-open-api -g https://llm-api.atomgit.com
+```
+
+透传任意 OpenAI 兼容上游（本地网关 / 网页版逆向 / 第三方 API，无需 AtomCode 登录）：
+
+```bash
+atomcode-open-api -g http://127.0.0.1:8000
 ```
 
 输出：
@@ -131,12 +141,13 @@ for chunk in stream:
 ## 命令行参数
 
 ```
-atomcode-open-api [-p PORT] [-H HOST] [-g GATEWAY] [-v]
+atomcode-open-api [-p PORT] [-H HOST] [-g GATEWAY] [-k API_KEY] [-v]
 
 参数:
   -p, --port PORT      监听端口 (default: 8899)
   -H, --host HOST      监听地址 (default: 127.0.0.1)
   -g, --gateway URL    网关地址 (default: https://api-ai.gitcode.com)
+  -k, --api-key KEY    透传模式的上游 API Key (Authorization: Bearer <key>)
   -v, --verbose        输出详细日志
   --version            显示版本
 ```
@@ -227,6 +238,56 @@ set ATOMCODE_API_KEY=any-string
 # 验证
 codex exec "Reply with exactly: PONG"
 ```
+
+## 透传模式接入指南
+
+透传模式 = 本代理把请求原样转发给任意 OpenAI 兼容上游。接入新源只需一行 `-g`，无需改代码。
+
+### 1. 接入 DeepSeek 网页版（免费，逆向通道）
+
+使用开源项目 [deepseek-free-api](https://github.com/Fly143/deepseek-free-api)（纯 HTTP 逆向 chat.deepseek.com，支持 Responses API / 工具调用 / PoW 自动求解 / Token 自动刷新）。
+
+```bash
+git clone https://github.com/Fly143/deepseek-free-api.git
+cd deepseek-free-api
+pip install -r requirements.txt
+python proxy.py          # 服务启动于 http://127.0.0.1:8000
+```
+
+配置账号（二选一）：
+
+**方式 A：账号密码登录（推荐，支持 Token 自动刷新）**
+打开 `http://127.0.0.1:8000/admin`（默认 admin/admin），用 DeepSeek 网页版手机号/邮箱登录。
+
+**方式 B：cURL 导入（不保存密码，Token 过期需手动更新）**
+1. 打开 chat.deepseek.com 并登录
+2. 按 F12 → Network 面板
+3. 发送任意消息，找到 completion 请求
+4. 右键 → Copy as cURL，粘贴到 admin 面板的 API 配置
+
+启动本代理：
+
+```bash
+atomcode-open-api -g http://127.0.0.1:8000
+```
+
+可用模型（以 /v1/models 为准）：`deepseek-default`、`deepseek-reasoner`（深度思考）、`deepseek-search`（联网）、`deepseek-expert`、`deepseek-vision`（图像）等。
+
+> ⚠️ DeepSeek 官方检测严格：单账号并发不要超过 2，否则账号封禁 1 天；建议配置 2-3 个账号轮询。不要在客户端里点"测试连接"。
+
+### 2. 接入本地网关（如 9router）
+
+```bash
+atomcode-open-api -g http://127.0.0.1:20128
+```
+
+### 3. 接入第三方 OpenAI 兼容 API（需 key）
+
+```bash
+atomcode-open-api -g https://api.example.com -k sk-xxx
+```
+
+> 透传模式下无需 AtomCode 登录（`~/.atomcode/auth.toml` 缺失也能启动）。
 
 ## 配额说明
 
