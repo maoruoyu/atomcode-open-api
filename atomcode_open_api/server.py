@@ -139,7 +139,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             req = json.loads(body)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             self._respond_json(400, {"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}})
             self._log_request(
                 start_ts=start_ts,
@@ -172,7 +172,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         start_ts = time.time()
         try:
             req = json.loads(body)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             self._respond_json(400, {"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}})
             self._log_request(
                 start_ts=start_ts,
